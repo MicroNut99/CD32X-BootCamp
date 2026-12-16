@@ -11,7 +11,7 @@
  * the slave's handshake, so a reply can never look like 'GO'):
  *   0x090r  registers with RV = r: COMM2-8 SYSSTAT four times, COMM10 FIFOSTAT, COMM12 TIMER
  *   0x0A00  MCU status + disk: COMM2 the first status's raw word (0xFFFF none), COMM4 its result, COMM6 DIR_LD "/",
- *           COMM8 DISK_INIT, COMM10 bytes flushed before / after the first status (8 + 8 bits), COMM12 a second status
+ *           COMM8 DISK_INIT, COMM10 bytes flushed before / after the first status (8 + 8 bits), COMM12 a second status's raw word
  *   0x0B00  ROM_PATH: COMM2 length (0xFFFF none), COMM4 status, COMM6 bytes flushed after it
  *   0x0C00  find + open EDSDDATA.BIN (the ROM's folder, /EDSD/, /): COMM2 1 / 2 / 3 / 0 none, COMM4 the last result,
  *           COMM8+10 its size
@@ -138,7 +138,8 @@ static void cmd_init(void)
     st = ed_status(); raw1 = last_raw;
     left = ed_flush();
     st2 = ed_status();
-    if (st != NOANS || st2 != NOANS)
+    st2 = last_raw;                                            /* (V3: the raw word - its low byte is the LAST command's result) */
+    if (st != NOANS || st2 != 0xFFFF)
     {
         ed_cmd(0xC5); ed_wr(&args, 1); ed_str("/");          /* DIR_LD "/": is the card mounted? (krikzz's ed_init) */
         r1 = ed_status();

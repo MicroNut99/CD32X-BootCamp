@@ -77,3 +77,11 @@ A green ares run is never a console pass.
 **V2 (run 5D17):** the flush waits 10 ms (the MCU's timer) before draining and says how many bytes it threw away; two
 status commands, both shown (`STATUS a THEN b`), either right goes on; after ROM_PATH whatever is left is flushed; the
 file is looked for beside the ROM, then in `/EDSD/`, then in `/` (V1 never tried `/EDSD/` when ROM_PATH failed).
+
+**Console, run 5D17 (V2):** `STATUS A505 THEN 0005 DIR 0000`, nothing to flush before or after. **The MCU answers every
+time** - `A5` is its key; the low byte is the result of the *last* command (krikzz's `ed_check_status` is sent after a
+command), here 05 from something the menu did before the probe started. V1 and V2 read that 05 as "no MCU" and
+stopped: the probe's mistake, not the console's. V2's second word was shown as a result, not the raw word.
+
+**V3 (run 5D18):** the MCU counts as there when a status's high byte is `A5`; both raw words shown.
+

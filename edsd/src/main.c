@@ -342,7 +342,11 @@ int main(void)
     md(0x0A00, 0, 0, 0);
     const uint16_t raw = (uint16_t)COMM_W(2), st1 = (uint16_t)COMM_W(4), dl = (uint16_t)COMM_W(6), di = (uint16_t)COMM_W(8);
     const uint16_t fl = (uint16_t)COMM_W(10), st2 = (uint16_t)COMM_W(12);
-    const int st = (st1 == 0 || st2 == 0) ? 0 : 1;     /* V2: the first status was off on the console, the rest right */
+    /* V3: the console (5D16, 5D17) answered A505 then A505: the MCU is there.  STATUS's low byte is the result of the
+     * LAST command (krikzz's ed_check_status after a command) - here one the EverDrive's menu sent before the probe
+     * started, not ours.  So the MCU answers when the high byte is A5 (or 5A); st1 / st2 do not matter here. */
+    (void)st1;
+    const int st = ((raw >> 8) == 0xA5 || (raw >> 8) == 0x5A || (st2 >> 8) == 0xA5 || (st2 >> 8) == 0x5A) ? 0 : 1;
     {
         Ln l; z_(&l); s_(&l, "2 MCU STATUS "); h_(&l, raw, 4); s_(&l, " THEN "); h_(&l, st2, 4);
         s_(&l, " DIR "); h_(&l, dl, 4);
@@ -353,7 +357,7 @@ int main(void)
     }
     if (st != 0)
     {
-        put(row++, C_RED, (st1 == 0x200 && st2 == 0x200) ? "  THE MCU DOES NOT ANSWER" : "  THE MCU'S STATUS IS NOT A5XX");
+        put(row++, C_RED, (raw == 0xFFFF && st2 == 0xFFFF) ? "  THE MCU DOES NOT ANSWER" : "  THE MCU'S STATUS IS NOT A5XX");
         stopped = 1;
     }
     else
