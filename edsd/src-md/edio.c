@@ -25,6 +25,7 @@
  *           then 64 KB read again and checked against the pattern.  RV = 1 only inside each block.  Reply: COMM2
  *           result, COMM4 / COMM6 TIMER, COMM8+10 wrong bytes in the 64 KB, COMM12 the first wrong one's block
  *   0x1000  close the file: COMM2 result
+ *   0x1100  (V4) the cart lent to the slave COMM12 times, no copy: COMM2 the windows lent
  */
 #include <stdint.h>
 
@@ -347,6 +348,22 @@ static void cmd_close(void)
     COMMW(2) = st;
 }
 
+/* V4: the control for test 6 - the cart lent to the slave COMM12 times with no copy running, 64 SYSSTAT reads between */
+static void cmd_lend_only(void)
+{
+    uint16_t want = COMMW(12), lent = 0, i, s;
+    int k;
+    RV_ON();
+    for (i = 0; i < want; i++)
+    {
+        for (k = 0; k < 64; k++) s = ED_SYS;
+        (void)s;
+        { const int r = lend(200); if (r == -2) break; if (r == 0) lent++; }
+    }
+    RV_OFF();
+    COMMW(2) = lent;
+}
+
 void ed_dispatch(uint32_t c)
 {
     static int inited;
@@ -361,6 +378,7 @@ void ed_dispatch(uint32_t c)
     case 0x0E: cmd_bulk((uint16_t)(c & 0xFF)); break;
     case 0x0F: cmd_fifo(); break;
     case 0x10: cmd_close(); break;
+    case 0x11: cmd_lend_only(); break;
     }
     RV_OFF();
     COMMW(0) = 0;

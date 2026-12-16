@@ -85,3 +85,17 @@ stopped: the probe's mistake, not the console's. V2's second word was shown as a
 
 **V3 (run 5D18):** the MCU counts as there when a status's high byte is `A5`; both raw words shown.
 
+**Console, run 5D18 (V3) - the first full run:**
+
+| Test | Console |
+|---|---|
+| 3 | ROM_PATH: no answer (`NOT GIVEN 200`); the file found in `/EDSD/`, 2,097,152 bytes |
+| **4 bulk (card -> PSRAM)** | **2048 KB in 404 ms = 5,069 KB/s**; banks 4-7 right for the 68000 and both SH2s (FCI address = bank x 512 KB; W not needed) |
+| **5 FIFO (card -> 68000 RAM)** | **256 KB in 1,626 ms = 157 KB/s**; 64 KB checked right |
+| 6 bulk with the slave reading in lent windows | the copy 404 ms (192 windows lent) and **its data right** - but **52,222 of the slave's 52,224 reads wrong**: an SH2 reading the cart during a copy gets garbage (the copy is not harmed) |
+| 7 | skipped (no registers at RV = 0) |
+
+**V4 (run 5D19):** test 6's control - the slave reads bank 1 in 192 lent windows with no copy running (were 6's wrong
+reads the copy's, or the lending's?) and the first wrong read on its own line; test 8: one copy of 32 KB and one of 128 KB
+(a single command's cost).
+

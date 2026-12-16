@@ -179,6 +179,7 @@ static uint8_t LC[NL];
 static void put(int row, uint8_t c, const char *s)
 {
     int i = 0;
+    if (row < 0 || row >= NL || (row == NL - 1 && c != C_YELLOW && c != C_RED)) return;
     for (; s[i] && i < 40; i++) L[row][i] = s[i];
     L[row][i] = 0;
     LC[row] = c;
@@ -202,7 +203,7 @@ static void z_(Ln *l) { l->n = 0; l->b[0] = 0; }
 
 /* ---- the tests ------------------------------------------------------------------------------------------- */
 
-static int row = 2;
+static int row = 2;                 /* (rows past NL - 2 are dropped: NL - 1 is DONE's) */
 static int stopped;
 
 static void stop_68k(void)
@@ -458,8 +459,16 @@ int main(void)
         /* 6: bulk with the cart lent to the slave */
         if (!regs_ok[1]) put(row++, C_RED, "6, 7 SKIPPED: NO STROBE");
         else {
-        put(row, C_CYAN, "6 BULK, SLAVE READS BETWEEN..."); show();
+        /* V4: the control - the slave reads bank 1 in the same lent windows with no copy running */
+        put(row, C_CYAN, "6 SLAVE ALONE..."); show();
         md(0x0601, 1, 0, 0);                        /* window 1 = bank 1: what the slave reads */
+        JOB->seed = seed_of(1); JOB->reads = 0; JOB->rbad = 0; JOB->windows = 0; JOB->armed = 1;
+        md(0x1100, 0, 0, 192);
+        JOB->armed = 0;
+        z_(&l); s_(&l, "6 SLAVE ALONE: READS "); d_(&l, JOB->reads); s_(&l, " WRONG "); d_(&l, JOB->rbad);
+        put(row++, JOB->rbad ? C_RED : C_GREEN, l.b);
+        if (JOB->rbad) { z_(&l); s_(&l, "  FIRST @"); h_(&l, JOB->rfirst, 5); s_(&l, " = "); h_(&l, JOB->rgot, 4); put(row++, C_RED, l.b); }
+        put(row, C_CYAN, "6 BULK, SLAVE READS BETWEEN..."); show();
         JOB->seed = seed_of(1); JOB->reads = 0; JOB->rbad = 0; JOB->windows = 0; JOB->armed = 1;
         ms = bulk(8, 1);
         JOB->armed = 0;
@@ -467,8 +476,8 @@ int main(void)
         if (!ms) { s_(&l, "6 FAILED "); h_(&l, bulk_err, 4); put(row++, C_RED, l.b); }
         else { s_(&l, "6 BULK "); d_(&l, ms); s_(&l, " MS, LENT "); d_(&l, bulk_lent); s_(&l, " TIMES"); put(row++, C_GREEN, l.b); }
         z_(&l); s_(&l, "  SLAVE READS "); d_(&l, JOB->reads); s_(&l, " WRONG "); d_(&l, JOB->rbad);
-        if (JOB->rbad) { s_(&l, " @"); h_(&l, JOB->rfirst, 5); s_(&l, "="); h_(&l, JOB->rgot, 4); }
         put(row++, JOB->rbad ? C_RED : C_GREEN, l.b);
+        if (JOB->rbad) { z_(&l); s_(&l, "  FIRST @"); h_(&l, JOB->rfirst, 5); s_(&l, " = "); h_(&l, JOB->rgot, 4); put(row++, C_RED, l.b); }
         if (ms) { int bad_at; line_ok("DATA", check4(8, &bad_at)); }
         show();
 
@@ -488,6 +497,22 @@ int main(void)
             if (ms) { int bad_at; line_ok("DATA", check4(12, &bad_at)); }
         }
         else put(row++, C_GREY, "7 SKIPPED: NO REGISTERS AT RV0");
+
+        /* V4: one copy of 32 KB and one of 128 KB - what a single command costs (a stage's piece, a stream's chunk) */
+        put(row, C_CYAN, "8 ONE COPY..."); show();
+        {
+            uint32_t m[2]; uint16_t e = 0;
+            const uint16_t units[2] = { 8, 32 };
+            for (int k = 0; k < 2; k++)
+            {
+                md(0x0E00, 0, 4u * 0x80000u, units[k]);
+                if ((uint16_t)COMM_W(2)) e = (uint16_t)COMM_W(2);
+                m[k] = (uint16_t)((uint16_t)COMM_W(6) - (uint16_t)COMM_W(4));
+            }
+            z_(&l);
+            if (e) { s_(&l, "8 FAILED "); h_(&l, e, 4); put(row++, C_RED, l.b); }
+            else { s_(&l, "8 ONE COPY: 32 KB "); d_(&l, m[0]); s_(&l, " MS, 128 KB "); d_(&l, m[1]); s_(&l, " MS"); put(row++, C_GREEN, l.b); }
+        }
         }
         md(0x1000, 0, 0, 0);
     }

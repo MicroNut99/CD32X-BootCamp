@@ -230,13 +230,13 @@ handle_req:
         bls     ed_fill
         cmpi.w  #0x08FF,d0
         bls     ed_verify
-        cmpi.w  #0x10FF,d0
+        cmpi.w  #0x11FF,d0
         bls     ed_card
 | unknown command
         move.w  #0,0xA15120         /* done */
         bra.b   main_loop
 
-| ---- edsd: 0x0900-0x10FF are the SD card probe's commands, in C (edio.c, run from work RAM like this
+| ---- edsd: 0x0900-0x11FF are the SD card probe's commands, in C (edio.c, run from work RAM like this
 | code: build's objcopy puts its .text in .data).  ed_dispatch answers and clears COMM0 itself.
 ed_card:
         andi.l  #0xFFFF,d0
