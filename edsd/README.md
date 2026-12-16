@@ -64,4 +64,16 @@ A green ares run is never a console pass.
 
 ## Results
 
-(none yet)
+**Console, 16 Dec 2026, run 5D16** (Genesis + 32X + Mega EverDrive PRO, stock core; the owner's video, both files in
+`/EDSD/`):
+- **RV = 1: the registers answer through the 32X.** SYSSTAT `55A0` / `55A8` alternating (the strobe toggles each read),
+  FIFOSTAT `C000` (both FIFOs empty), **TIMER 0x014E -> 0x0216 = 200 ms in 12 vblanks** (60 Hz: 200 ms exactly).
+- **RV = 0: they do not** - `3410 3250 3050 3239`, FIFOSTAT `3039`, the timer still: whatever the bus held. So every
+  register access needs RV = 1 (as writes did, Super Hang-On FX docs/13), and test 7 is skipped for good.
+- **The MCU answers**: `DIR_LD "/"` came back `A500` (the card is mounted). But the *first* status after the start was
+  not `A5xx` (screen: `THE MCU'S STATUS IS NOT A5XX`), and **ROM_PATH got no bytes at all in 3 s** (`LEN FFFF ST 0200`).
+  V1 stopped there.
+
+**V2 (run 5D17):** the flush waits 10 ms (the MCU's timer) before draining and says how many bytes it threw away; two
+status commands, both shown (`STATUS a THEN b`), either right goes on; after ROM_PATH whatever is left is flushed; the
+file is looked for beside the ROM, then in `/EDSD/`, then in `/` (V1 never tried `/EDSD/` when ROM_PATH failed).

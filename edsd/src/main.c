@@ -340,37 +340,40 @@ int main(void)
     /* 2: the MCU */
     put(row, C_CYAN, "2 MCU..."); show();
     md(0x0A00, 0, 0, 0);
-    const uint16_t raw = (uint16_t)COMM_W(2), st = (uint16_t)COMM_W(4), dl = (uint16_t)COMM_W(6), di = (uint16_t)COMM_W(8);
+    const uint16_t raw = (uint16_t)COMM_W(2), st1 = (uint16_t)COMM_W(4), dl = (uint16_t)COMM_W(6), di = (uint16_t)COMM_W(8);
+    const uint16_t fl = (uint16_t)COMM_W(10), st2 = (uint16_t)COMM_W(12);
+    const int st = (st1 == 0 || st2 == 0) ? 0 : 1;     /* V2: the first status was off on the console, the rest right */
     {
-        Ln l; z_(&l); s_(&l, "2 MCU STATUS "); h_(&l, raw, 4); s_(&l, "  DIR "); h_(&l, dl, 4);
+        Ln l; z_(&l); s_(&l, "2 MCU STATUS "); h_(&l, raw, 4); s_(&l, " THEN "); h_(&l, st2, 4);
+        s_(&l, " DIR "); h_(&l, dl, 4);
         if (dl && dl != 0xFFFF) { s_(&l, " INIT "); h_(&l, di, 4); }
         put(row++, st == 0 ? C_GREEN : C_RED, l.b);
+        z_(&l); s_(&l, "  FLUSHED BEFORE "); d_(&l, fl >> 8); s_(&l, " AFTER "); d_(&l, fl & 0xFF); s_(&l, " BYTES");
+        put(row++, C_GREY, l.b);
     }
     if (st != 0)
     {
-        put(row++, C_RED, st == 0x200 ? "  THE MCU DOES NOT ANSWER" : "  THE MCU'S STATUS IS NOT A5XX");
-        md(0x0B00, 0, 0, 0);                        /* (try the path anyway: it says whether bytes come back) */
-        Ln l; z_(&l); s_(&l, "  ROM PATH LEN "); h_(&l, (uint16_t)COMM_W(2), 4); s_(&l, " ST "); h_(&l, (uint16_t)COMM_W(4), 4);
-        put(row++, C_GREY, l.b);
+        put(row++, C_RED, (st1 == 0x200 && st2 == 0x200) ? "  THE MCU DOES NOT ANSWER" : "  THE MCU'S STATUS IS NOT A5XX");
         stopped = 1;
     }
     else
     {
         md(0x0B00, 0, 0, 0);
-        const uint16_t pl = (uint16_t)COMM_W(2), ps = (uint16_t)COMM_W(4);
+        const uint16_t pl = (uint16_t)COMM_W(2), ps = (uint16_t)COMM_W(4), pf = (uint16_t)COMM_W(6);
         /* 3: the file */
         put(row, C_CYAN, "3 FILE..."); show();
         md(0x0C00, 0, 0, 0);
         const uint16_t which = (uint16_t)COMM_W(2), fr = (uint16_t)COMM_W(4);
         const uint32_t size = COMM_L(8);
-        Ln l; z_(&l); s_(&l, "3 ROM PATH "); s_(&l, ps == 0 ? "OK" : "NOT GIVEN "); if (ps) h_(&l, ps, 2);
-        if (pl < 0xFFFE) { s_(&l, " LEN "); d_(&l, pl); }
+        Ln l; z_(&l); s_(&l, "3 ROM PATH "); s_(&l, ps == 0 ? "OK" : "NOT GIVEN "); if (ps) h_(&l, ps, 3);
+        if (pl < 0xFFFE) { s_(&l, " LEN "); d_(&l, pl); } else { s_(&l, " LEN "); h_(&l, pl, 4); }
+        if (pf) { s_(&l, " LEFT "); d_(&l, pf); }
         put(row++, ps == 0 ? C_GREEN : C_YELLOW, l.b);
         if (!which)
         {
             z_(&l); s_(&l, "  EDSDDATA.BIN NOT FOUND ("); h_(&l, fr, 2); s_(&l, ")");
             put(row++, C_RED, l.b);
-            put(row++, C_YELLOW, "  PUT IT BESIDE THE ROM, OR IN /EDSD/");
+            put(row++, C_YELLOW, "  LOOKED IN THE ROM'S FOLDER, /EDSD/, /");
             stopped = 1;
         }
         else

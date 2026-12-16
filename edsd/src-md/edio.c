@@ -10,9 +10,10 @@
  * Commands (COMM0 from the master SH2; ed_dispatch answers and clears COMM0; COMM14 is never written here except as
  * the slave's handshake, so a reply can never look like 'GO'):
  *   0x090r  registers with RV = r: COMM2-8 SYSSTAT four times, COMM10 FIFOSTAT, COMM12 TIMER
- *   0x0A00  MCU status + disk: COMM2 the raw status word (0xFFFF none), COMM4 its result, COMM6 DIR_LD "/", COMM8 DISK_INIT
- *   0x0B00  ROM_PATH: COMM2 length (0xFFFF none), COMM4 status
- *   0x0C00  find + open EDSDDATA.BIN (the ROM's folder, then /EDSD/): COMM2 1 / 2 / 0 none, COMM4 the last result,
+ *   0x0A00  MCU status + disk: COMM2 the first status's raw word (0xFFFF none), COMM4 its result, COMM6 DIR_LD "/",
+ *           COMM8 DISK_INIT, COMM10 bytes flushed before / after the first status (8 + 8 bits), COMM12 a second status
+ *   0x0B00  ROM_PATH: COMM2 length (0xFFFF none), COMM4 status, COMM6 bytes flushed after it
+ *   0x0C00  find + open EDSDDATA.BIN (the ROM's folder, /EDSD/, /): COMM2 1 / 2 / 3 / 0 none, COMM4 the last result,
  *           COMM8+10 its size
  *   0x0Dnn  the opened path's bytes nn*12.. in COMM2-12
  *   0x0E0f  bulk: file offset COMM2 x 64 KB, FCI address COMM8+10, length COMM12 x 4 KB, read by the MCU straight into
@@ -79,11 +80,17 @@ static int ed_rd(void *p, uint16_t n)
 static void ed_cmd(uint8_t c) { ED_DATA = '+'; ED_DATA = (uint8_t)('+' ^ 0xFF); ED_DATA = c; ED_DATA = (uint8_t)(c ^ 0xFF); }
 static void ed_str(const char *s) { uint16_t n = 0; while (s[n]) n++; put16(n); ed_wr(s, n); }
 
-static void ed_flush(void)
+/* krikzz's ed_fifo_flush, with time for the MCU: two zero bytes, 10 ms (its timer), then whatever came is thrown
+ * away.  Returns the bytes thrown away. */
+static uint16_t ed_flush(void)
 {
     uint32_t i;
+    uint16_t n = 0, t0;
     ED_DATA = 0; ED_DATA = 0;
-    for (i = 0; i < 8192 && !(ED_FSTAT & 0x8000); i++) (void)ED_DATA;
+    t0 = ED_TIMER;
+    for (i = 0; i < 400000 && (uint16_t)(ED_TIMER - t0) < 10; i++) { }
+    for (i = 0; i < 8192 && !(ED_FSTAT & 0x8000); i++) { (void)ED_DATA; n++; }
+    return n;
 }
 
 static uint16_t ed_status(void)
@@ -120,39 +127,45 @@ static void cmd_regs(uint16_t rv)
     COMMW(2) = a; COMMW(4) = b; COMMW(6) = c; COMMW(8) = d; COMMW(10) = f; COMMW(12) = t;
 }
 
+/* V2 (the console's first run, 16 Dec: the first status was not A5xx, the next one was): the first status's raw word
+ * and a second one are both reported, and the bytes the flushes threw away */
 static void cmd_init(void)
 {
-    uint16_t st, r1 = 0xFFFF, r2 = 0xFFFF;
+    uint16_t st, st2, raw1, r1 = 0xFFFF, r2 = 0xFFFF, drained, left;
     uint8_t args = 0;
     RV_ON();
-    ed_flush();
-    st = ed_status();
-    if (st != NOANS)
+    drained = ed_flush();
+    st = ed_status(); raw1 = last_raw;
+    left = ed_flush();
+    st2 = ed_status();
+    if (st != NOANS || st2 != NOANS)
     {
         ed_cmd(0xC5); ed_wr(&args, 1); ed_str("/");          /* DIR_LD "/": is the card mounted? (krikzz's ed_init) */
         r1 = ed_status();
         if (r1) { ed_cmd(0xC0); r2 = ed_status(); }           /* DISK_INIT if not */
     }
     RV_OFF();
-    COMMW(2) = last_raw; COMMW(4) = st; COMMW(6) = r1; COMMW(8) = r2;
+    COMMW(2) = raw1; COMMW(4) = st; COMMW(6) = r1; COMMW(8) = r2;
+    COMMW(10) = (uint16_t)(drained << 8 | (left & 0xFF)); COMMW(12) = st2;
 }
 
 static void cmd_rom_path(void)
 {
     uint8_t t = 0;
-    uint16_t n = 0xFFFF, st = NOANS;
+    uint16_t n = 0xFFFF, st = NOANS, left;
     rom_path[0] = 0;
     RV_ON();
     ed_cmd(0x31); ed_wr(&t, 1);
     if (!ed_rd(&n, 2))
     {
         if (n < sizeof rom_path && !ed_rd(rom_path, n)) { rom_path[n] = 0; st = ed_status(); }
-        else { ed_flush(); n = 0xFFFE; }
+        else n = 0xFFFE;
     }
     else n = 0xFFFF;
+    left = ed_flush();                                         /* (V2: whatever is left, so the next command starts clean) */
     RV_OFF();
     if (st) rom_path[0] = 0;
-    COMMW(2) = n; COMMW(4) = st;
+    COMMW(2) = n; COMMW(4) = st; COMMW(6) = left;
 }
 
 /* FINFO then FOPEN: 0 = opened, else the result */
@@ -170,29 +183,35 @@ static uint16_t try_file(const char *p, uint32_t *size)
     return ed_status();
 }
 
+static uint16_t try_path(const char *a, const char *b, uint32_t *size)
+{
+    int i = 0, j;
+    for (j = 0; a[j]; j++) dpath[i++] = a[j];
+    for (j = 0; b[j]; j++) dpath[i++] = b[j];
+    dpath[i] = 0;
+    return try_file(dpath, size);
+}
+
+/* EDSDDATA.BIN: beside the ROM (if the MCU gave its path), then /EDSD/, then the card's root */
 static void cmd_find(void)
 {
-    static const char name[] = "EDSDDATA.BIN", fixed[] = "/EDSD/EDSDDATA.BIN";
+    static const char name[] = "EDSDDATA.BIN";
+    char folder[208];
     uint32_t size = 0;
     uint16_t r = NOANS, which = 0;
-    int i, j, slash = -1;
+    int i, slash = -1;
     RV_ON();
     for (i = 0; rom_path[i]; i++) if (rom_path[i] == '/') slash = i;
     if (slash >= 0)
     {
-        for (i = 0; i <= slash; i++) dpath[i] = rom_path[i];
-        for (j = 0; name[j]; j++) dpath[i++] = name[j];
-        dpath[i] = 0;
-        r = try_file(dpath, &size);
+        for (i = 0; i <= slash; i++) folder[i] = rom_path[i];
+        folder[i] = 0;
+        r = try_path(folder, name, &size);
         if (!r) which = 1;
     }
-    if (!which && r != NOANS)
-    {
-        for (i = 0; fixed[i]; i++) dpath[i] = fixed[i];
-        dpath[i] = 0;
-        r = try_file(dpath, &size);
-        if (!r) which = 2;
-    }
+    if (!which) { r = try_path("/EDSD/", name, &size); if (!r) which = 2; }
+    if (!which) { r = try_path("/", name, &size); if (!r) which = 3; }
+    if (!which) (void)ed_flush();
     RV_OFF();
     if (!which) dpath[0] = 0;
     COMMW(2) = which; COMMW(4) = r; COMML(8) = size;
