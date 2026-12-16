@@ -1,0 +1,347 @@
+/* edsd - the SD card probe, the 68000's half (CD32X BootCamp, 16 Dec 2026).
+ *
+ * krikzz's edio protocol (github.com/krikzz/mega-ed-pub, edio/everdrive.c) rewritten for the probe: the same command
+ * bytes, but nothing here waits for ever - every wait has a limit and says so.  The EverDrive's MCU owns the SD card;
+ * the 68000 talks to it through its registers at 0xA130D0 (FIFODATA +1, FIFOSTAT +2, SYSSTAT +4, TIMER +6).
+ *
+ * This file runs from work RAM: the build renames its .text / .rodata to .data, which crt0.s copies to 0xFF0000.  With
+ * RV = 1 the cart leaves 0x880000, so no code may run from the cart then.  Interrupts are off (do_main).
+ *
+ * Commands (COMM0 from the master SH2; ed_dispatch answers and clears COMM0; COMM14 is never written here except as
+ * the slave's handshake, so a reply can never look like 'GO'):
+ *   0x090r  registers with RV = r: COMM2-8 SYSSTAT four times, COMM10 FIFOSTAT, COMM12 TIMER
+ *   0x0A00  MCU status + disk: COMM2 the raw status word (0xFFFF none), COMM4 its result, COMM6 DIR_LD "/", COMM8 DISK_INIT
+ *   0x0B00  ROM_PATH: COMM2 length (0xFFFF none), COMM4 status
+ *   0x0C00  find + open EDSDDATA.BIN (the ROM's folder, then /EDSD/): COMM2 1 / 2 / 0 none, COMM4 the last result,
+ *           COMM8+10 its size
+ *   0x0Dnn  the opened path's bytes nn*12.. in COMM2-12
+ *   0x0E0f  bulk: file offset COMM2 x 64 KB, FCI address COMM8+10, length COMM12 x 4 KB, read by the MCU straight into
+ *           the cart (CMD_F_FRD_MEM) while the 68000 waits.  f bit 0: every 64 waits the cart is lent to the slave SH2
+ *           (RV = 0, 'GO' / 'RD' ... 'ST' / 'OK' in COMM14 / COMM12); bit 1: the wait reads SYSSTAT with RV = 0 and the
+ *           slave reads the cart the whole time.  Reply: COMM2 result (0xEE01 the MCU never let go, 0xEE02 no answer),
+ *           COMM4 / COMM6 TIMER before / after, COMM8+10 the waits, COMM12 the windows lent
+ *   0x0F00  FIFO: file offset COMM2 x 64 KB, COMM8+10 bytes read 512 at a time into work RAM and thrown away (timed),
+ *           then 64 KB read again and checked against the pattern.  RV = 1 only inside each block.  Reply: COMM2
+ *           result, COMM4 / COMM6 TIMER, COMM8+10 wrong bytes in the 64 KB, COMM12 the first wrong one's block
+ *   0x1000  close the file: COMM2 result
+ */
+#include <stdint.h>
+
+typedef volatile uint8_t  vu8;
+typedef volatile uint16_t vu16;
+typedef volatile uint32_t vu32;
+
+#define COMMW(o)  (*(vu16 *)(0xA15120 + (o)))
+#define COMML(o)  (*(vu32 *)(0xA15120 + (o)))
+#define ED_DATA   (*(vu8  *)0xA130D1)
+#define ED_FSTAT  (*(vu16 *)0xA130D2)
+#define ED_SYS    (*(vu16 *)0xA130D4)
+#define ED_TIMER  (*(vu16 *)0xA130D6)
+
+/* (move.b, never gcc's clr.b: the 68000's clr reads before it writes - Super Hang-On FX docs/13) */
+#define RV_ON()   __asm__ volatile("move.b #1,0xA15107" ::: "memory")
+#define RV_OFF()  __asm__ volatile("move.b #0,0xA15107" ::: "memory")
+
+#define WAIT_LIMIT   600000UL       /* ~3 s of FIFO polling */
+#define HALT_LIMIT   9000000UL      /* ~60 s: the MCU's copy */
+#define HAND_LIMIT   200000UL       /* the slave's handshake */
+
+#define NOANS        0x200          /* ed_status: no answer; 0x100 | b = an answer that was not 0xA5 / 0x5A */
+
+static uint16_t last_raw;
+static char     rom_path[208];
+static char     dpath[224];
+static uint8_t  buf[512];
+static uint16_t fseed[16];
+
+static void put16(uint16_t v) { ED_DATA = (uint8_t)(v >> 8); ED_DATA = (uint8_t)v; }
+static void put32(uint32_t v) { put16((uint16_t)(v >> 16)); put16((uint16_t)v); }
+static void ed_wr(const void *p, uint16_t n) { const uint8_t *b = p; while (n--) ED_DATA = *b++; }
+
+/* n bytes from the MCU (krikzz's ed_fifo_rd, a block at a time), -1 after ~3 s with nothing there */
+static int ed_rd(void *p, uint16_t n)
+{
+    uint8_t *d = p;
+    while (n)
+    {
+        uint32_t w = 0;
+        uint16_t k;
+        while (((k = ED_FSTAT) & 0x8000) || (k & 0x7FF) == 0)
+            if (++w > WAIT_LIMIT) return -1;
+        k &= 0x7FF;
+        if (k > n) k = n;
+        n -= k;
+        while (k--) *d++ = ED_DATA;
+    }
+    return 0;
+}
+
+static void ed_cmd(uint8_t c) { ED_DATA = '+'; ED_DATA = (uint8_t)('+' ^ 0xFF); ED_DATA = c; ED_DATA = (uint8_t)(c ^ 0xFF); }
+static void ed_str(const char *s) { uint16_t n = 0; while (s[n]) n++; put16(n); ed_wr(s, n); }
+
+static void ed_flush(void)
+{
+    uint32_t i;
+    ED_DATA = 0; ED_DATA = 0;
+    for (i = 0; i < 8192 && !(ED_FSTAT & 0x8000); i++) (void)ED_DATA;
+}
+
+static uint16_t ed_status(void)
+{
+    uint8_t s[2];
+    ed_cmd(0x10);
+    if (ed_rd(s, 2)) { last_raw = 0xFFFF; return NOANS; }
+    last_raw = (uint16_t)(s[0] << 8 | s[1]);
+    if (s[0] != 0xA5 && s[0] != 0x5A) return (uint16_t)(0x100 | s[0]);
+    return s[1];
+}
+
+static uint16_t ed_seek(uint32_t off) { ed_cmd(0xCF); put32(off); return ed_status(); }
+
+/* the pattern of EDSDDATA.BIN (tools/make_data.py): word w of the file = pat(w & 0x3FFFF, fseed[w >> 18]) */
+static void seeds(void)
+{
+    uint16_t acc = 0;
+    int b;
+    for (b = 0; b < 16; b++) { fseed[b] = (uint16_t)(0xD5A0 ^ acc); acc = (uint16_t)(acc + 0x1F3D); }
+}
+static uint16_t pat_word(uint32_t w)
+{
+    uint32_t i = w & 0x3FFFF;
+    return (uint16_t)((i & 0xFFFF) ^ (((i >> 16) & 3) << 12) ^ fseed[(w >> 18) & 15]);
+}
+
+static void cmd_regs(uint16_t rv)
+{
+    uint16_t a, b, c, d, f, t;
+    if (rv) RV_ON();
+    a = ED_SYS; b = ED_SYS; c = ED_SYS; d = ED_SYS; f = ED_FSTAT; t = ED_TIMER;
+    if (rv) RV_OFF();
+    COMMW(2) = a; COMMW(4) = b; COMMW(6) = c; COMMW(8) = d; COMMW(10) = f; COMMW(12) = t;
+}
+
+static void cmd_init(void)
+{
+    uint16_t st, r1 = 0xFFFF, r2 = 0xFFFF;
+    uint8_t args = 0;
+    RV_ON();
+    ed_flush();
+    st = ed_status();
+    if (st != NOANS)
+    {
+        ed_cmd(0xC5); ed_wr(&args, 1); ed_str("/");          /* DIR_LD "/": is the card mounted? (krikzz's ed_init) */
+        r1 = ed_status();
+        if (r1) { ed_cmd(0xC0); r2 = ed_status(); }           /* DISK_INIT if not */
+    }
+    RV_OFF();
+    COMMW(2) = last_raw; COMMW(4) = st; COMMW(6) = r1; COMMW(8) = r2;
+}
+
+static void cmd_rom_path(void)
+{
+    uint8_t t = 0;
+    uint16_t n = 0xFFFF, st = NOANS;
+    rom_path[0] = 0;
+    RV_ON();
+    ed_cmd(0x31); ed_wr(&t, 1);
+    if (!ed_rd(&n, 2))
+    {
+        if (n < sizeof rom_path && !ed_rd(rom_path, n)) { rom_path[n] = 0; st = ed_status(); }
+        else { ed_flush(); n = 0xFFFE; }
+    }
+    else n = 0xFFFF;
+    RV_OFF();
+    if (st) rom_path[0] = 0;
+    COMMW(2) = n; COMMW(4) = st;
+}
+
+/* FINFO then FOPEN: 0 = opened, else the result */
+static uint16_t try_file(const char *p, uint32_t *size)
+{
+    uint8_t r, inf[9];
+    uint16_t n;
+    ed_cmd(0xD0); ed_str(p);
+    if (ed_rd(&r, 1)) return NOANS;
+    if (r) return r;
+    if (ed_rd(inf, 9) || ed_rd(&n, 2)) return NOANS;
+    while (n) { uint8_t x; if (ed_rd(&x, 1)) return NOANS; n--; }
+    *size = (uint32_t)inf[0] << 24 | (uint32_t)inf[1] << 16 | (uint32_t)inf[2] << 8 | inf[3];
+    ed_cmd(0xC9); r = 0x01; ed_wr(&r, 1); ed_str(p);          /* FA_READ */
+    return ed_status();
+}
+
+static void cmd_find(void)
+{
+    static const char name[] = "EDSDDATA.BIN", fixed[] = "/EDSD/EDSDDATA.BIN";
+    uint32_t size = 0;
+    uint16_t r = NOANS, which = 0;
+    int i, j, slash = -1;
+    RV_ON();
+    for (i = 0; rom_path[i]; i++) if (rom_path[i] == '/') slash = i;
+    if (slash >= 0)
+    {
+        for (i = 0; i <= slash; i++) dpath[i] = rom_path[i];
+        for (j = 0; name[j]; j++) dpath[i++] = name[j];
+        dpath[i] = 0;
+        r = try_file(dpath, &size);
+        if (!r) which = 1;
+    }
+    if (!which && r != NOANS)
+    {
+        for (i = 0; fixed[i]; i++) dpath[i] = fixed[i];
+        dpath[i] = 0;
+        r = try_file(dpath, &size);
+        if (!r) which = 2;
+    }
+    RV_OFF();
+    if (!which) dpath[0] = 0;
+    COMMW(2) = which; COMMW(4) = r; COMML(8) = size;
+}
+
+static void cmd_path_bytes(uint16_t part)
+{
+    int i, o = part * 12, end = 0;
+    for (i = 0; i < 6; i++)
+    {
+        uint8_t hi = 0, lo = 0;
+        if (!end) { hi = (uint8_t)dpath[o]; if (!hi) end = 1; else o++; }
+        if (!end) { lo = (uint8_t)dpath[o]; if (!lo) end = 1; else o++; }
+        COMMW(2 + 2 * i) = (uint16_t)(hi << 8 | lo);
+    }
+}
+
+/* lend the cart to the slave SH2 for a moment: RV = 0, 'GO', its 'RD', a wait, 'ST', its 'OK', RV = 1 */
+static int lend(uint16_t spin)
+{
+    uint32_t w = 0;
+    RV_OFF();
+    COMMW(14) = 0x474F;                                        /* 'GO' */
+    while (COMMW(12) != 0x5244) if (++w > HAND_LIMIT) { COMMW(14) = 0; RV_ON(); return -1; }
+    while (spin--) __asm__ volatile("nop");
+    COMMW(14) = 0x5354;                                        /* 'ST' */
+    w = 0;
+    while (COMMW(12) != 0x4F4B) if (++w > HAND_LIMIT) { COMMW(14) = 0; return -2; }   /* RV stays 0: the slave may still read */
+    COMMW(14) = 0;
+    RV_ON();
+    return 0;
+}
+
+static void cmd_bulk(uint16_t f)
+{
+    const uint32_t off = (uint32_t)COMMW(2) << 16, addr = COMML(8), len = (uint32_t)COMMW(12) << 12;
+    uint32_t n = 0;
+    uint16_t st, t0, t1, s, lent = 0;
+    int lending = f & 1, dead = 0;
+    RV_ON();
+    st = ed_seek(off);
+    if (st) { RV_OFF(); COMMW(2) = st; COMMW(4) = 0; COMMW(6) = 0; COMML(8) = 0; COMMW(12) = 0; return; }
+    ed_cmd(0xCB); put32(addr); put32(len);                     /* CMD_F_FRD_MEM */
+    t0 = ED_TIMER;
+    ED_SYS = 0x02;                                             /* krikzz's ed_halt_app: mcu busy, then the go byte */
+    ED_DATA = 0;
+    if (f & 2)
+    {   /* the wait with RV = 0, the slave reading the cart all the while */
+        uint32_t w = 0;
+        RV_OFF();
+        COMMW(14) = 0x474F;
+        while (COMMW(12) != 0x5244) if (++w > HAND_LIMIT) break;
+    }
+    for (;;)
+    {
+        if (++n > HALT_LIMIT) { st = 0xEE01; break; }
+        if (lending && !(n & 63) && !dead)
+        {
+            const int r = lend(200);
+            if (r == -2) { dead = 1; break; }
+            if (r == 0) lent++;
+        }
+        s = ED_SYS; if ((s & 0xFFF8) != 0x55A8) continue;
+        s = ED_SYS; if ((s & 0xFFF8) != 0x55A0) continue;
+        if (s & 0x02) continue;
+        st = 0;
+        break;
+    }
+    if (f & 2)
+    {
+        uint32_t w = 0;
+        COMMW(14) = 0x5354;
+        while (COMMW(12) != 0x4F4B) if (++w > HAND_LIMIT) { dead = 1; break; }
+        COMMW(14) = 0;
+        if (!dead) RV_ON();
+    }
+    if (dead) { COMMW(2) = 0xEE03; COMMW(4) = t0; COMMW(6) = 0; COMML(8) = n; COMMW(12) = lent; return; }
+    t1 = ED_TIMER;
+    if (!st) st = ed_status();
+    else { (void)ed_status(); }
+    RV_OFF();
+    COMMW(2) = st; COMMW(4) = t0; COMMW(6) = t1; COMML(8) = n; COMMW(12) = lent;
+}
+
+/* the FIFO: 512 bytes at a time into work RAM.  -1 = no answer, else the MCU's result for the block (0 ok) */
+static int fifo_block(void)
+{
+    uint8_t r;
+    ed_cmd(0xCA); put32(512);
+    if (ed_rd(&r, 1)) return -1;
+    if (r) return r;
+    return ed_rd(buf, 512) ? -1 : 0;
+}
+
+static void cmd_fifo(void)
+{
+    const uint32_t off = (uint32_t)COMMW(2) << 16, len = COMML(8);
+    uint32_t done, bad = 0;
+    uint16_t st, t0, t1, firstb = 0xFFFF;
+    int r = 0, i;
+    RV_ON();
+    st = ed_seek(off);
+    t0 = ED_TIMER;
+    RV_OFF();
+    if (st) { COMMW(2) = st; COMML(8) = 0; COMMW(12) = 0xFFFF; return; }
+    for (done = 0; done < len && !r; done += 512) { RV_ON(); r = fifo_block(); RV_OFF(); }
+    RV_ON(); t1 = ED_TIMER; RV_OFF();
+    if (!r)
+    {   /* 64 KB again, checked */
+        RV_ON(); st = ed_seek(off); RV_OFF();
+        for (done = 0; done < 0x10000 && !r && !st; done += 512)
+        {
+            uint32_t w = (off + done) >> 1;
+            RV_ON(); r = fifo_block(); RV_OFF();
+            if (r) break;
+            for (i = 0; i < 512; i += 2, w++)
+            {
+                const uint16_t e = pat_word(w);
+                const int nb = (buf[i] != (uint8_t)(e >> 8)) + (buf[i + 1] != (uint8_t)e);
+                if (nb) { bad += nb; if (firstb == 0xFFFF) firstb = (uint16_t)(done >> 9); }
+            }
+        }
+    }
+    COMMW(2) = r < 0 ? 0xEE02 : r ? (uint16_t)(0xEE00 | r) : st;
+    COMMW(4) = t0; COMMW(6) = t1; COMML(8) = bad; COMMW(12) = firstb;
+}
+
+static void cmd_close(void)
+{
+    uint16_t st;
+    RV_ON(); ed_cmd(0xCE); st = ed_status(); RV_OFF();
+    COMMW(2) = st;
+}
+
+void ed_dispatch(uint32_t c)
+{
+    static int inited;
+    if (!inited) { seeds(); inited = 1; }
+    switch (c >> 8)
+    {
+    case 0x09: cmd_regs(c & 1); break;
+    case 0x0A: cmd_init(); break;
+    case 0x0B: cmd_rom_path(); break;
+    case 0x0C: cmd_find(); break;
+    case 0x0D: cmd_path_bytes((uint16_t)(c & 0xFF)); break;
+    case 0x0E: cmd_bulk((uint16_t)(c & 0xFF)); break;
+    case 0x0F: cmd_fifo(); break;
+    case 0x10: cmd_close(); break;
+    }
+    RV_OFF();
+    COMMW(0) = 0;
+}

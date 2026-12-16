@@ -1,0 +1,5 @@
+out/
+build/
+*.32x
+src-md/*.bin
+src-md/output.map
