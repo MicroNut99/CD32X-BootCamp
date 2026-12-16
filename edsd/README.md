@@ -99,3 +99,15 @@ stopped: the probe's mistake, not the console's. V2's second word was shown as a
 reads the copy's, or the lending's?) and the first wrong read on its own line; test 8: one copy of 32 KB and one of 128 KB
 (a single command's cost).
 
+**Console, run 5D19 (V4):**
+- **The control: the slave alone, in 192 lent windows with no copy, 43,008 reads, 0 wrong.** During the copy (196
+  windows): 43,904 reads, **all wrong** (first at +0x15000: `D0D0`). So an SH2 cart read while the MCU copies is wrong -
+  every one - even with RV = 0; the copy is not harmed (its data right again).
+- **One copy: 32 KB in 7 ms, 128 KB in 26 ms** - about 5,000 KB/s with under ~1 ms per command.
+- The rest as 5D18: bulk 2 MB in 404 ms, FIFO 157 KB/s, ROM_PATH no reply.
+
+**What this gives a game** (the owner's archive on the card): a stage's data at ~5 MB/s while the SH2s keep off the cart
+(a 1.5 MB stage ~0.3 s; 14 MB ~2.8 s); during play, a copy of up to ~64 KB fits in the part of a frame the SH2s spend in
+SDRAM (32 KB = 7 ms of a 16.7 ms frame); the FIFO's 157 KB/s (~2.6 KB a frame) with the cart free for the SH2s.
+Written into `manuals/MegaEverDrivePro_SDCARD.md` §1.1.
+
